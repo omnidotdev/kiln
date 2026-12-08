@@ -130,7 +130,7 @@ mod tests {
         let plan = RubyProvider.plan(&ctx).unwrap();
 
         let deps = plan.stages.iter().find(|s| s.name == "deps").unwrap();
-        assert!(deps.commands[0].cache_mounts.is_empty());
+        assert_eq!(deps.commands[0].cache_mounts, [] as [String; 0]);
         // Gemfile.lock is copied as an optional glob paired with Gemfile.
         assert_eq!(deps.copy_files.len(), 1);
         assert_eq!(deps.copy_files[0].src, "Gemfile Gemfile.lock*");

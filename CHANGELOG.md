@@ -1,5 +1,11 @@
 # kiln
 
+## 0.2.1
+
+### Patch Changes
+
+- [#29](https://github.com/omnidotdev/kiln/pull/29) [`9386af5`](https://github.com/omnidotdev/kiln/commit/9386af58f89eb446faf6a27435e906a844586c28) Thanks [@coopbri](https://github.com/coopbri)! - Vite and Astro apps with their own server now run that server instead of being served as static files. SvelteKit sites built with the static adapter now serve the right folder.
+
 ## 0.2.0
 
 ### Minor Changes

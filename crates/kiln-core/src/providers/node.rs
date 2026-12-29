@@ -117,6 +117,23 @@ impl NodeProvider {
         }
     }
 
+    /// Whether the `start` script runs the app's own server, rather than a dev
+    /// server, a preview of the build, or a static file server (all of which
+    /// scaffolds ship as `start` for a site that is really static).
+    fn starts_own_server(ctx: &AppContext) -> bool {
+        const NOT_A_SERVER: [&str; 6] = ["vite", "astro", "serve", "http-server", "dev", "preview"];
+        ctx.read_file("package.json")
+            .ok()
+            .and_then(|pkg| serde_json::from_str::<serde_json::Value>(&pkg).ok())
+            .and_then(|parsed| parsed.pointer("/scripts/start")?.as_str().map(str::to_string))
+            .is_some_and(|start| {
+                // Only the last command stays running (`vite build && node server.js`)
+                start.rsplit("&&").next().is_some_and(|command| {
+                    !command.trim().is_empty() && !command.split_whitespace().any(|word| NOT_A_SERVER.contains(&word))
+                })
+            })
+    }
+
     /// The static output directory to serve for a build-to-static framework
     /// (Next.js `output: export`, Vite, Astro, Create React App, `SvelteKit` with
     /// the static adapter, or Angular), if this is one. Such a project builds to
@@ -126,8 +143,11 @@ impl NodeProvider {
         if Self::is_next_static_export(ctx) {
             return Some("out".to_string());
         }
-        if Self::has_dependency(ctx, "vite") || Self::has_dependency(ctx, "astro") {
-            return Some("dist".to_string());
+        // Vite and Astro also build server-rendered apps, whose `start` script runs
+        // the built server. Serving `dist` for one of those would answer with a
+        // directory listing instead of the app.
+        if (Self::has_dependency(ctx, "vite") || Self::has_dependency(ctx, "astro")) && Self::starts_own_server(ctx) {
+            return None;
         }
         if Self::has_dependency(ctx, "react-scripts") {
             return Some("build".to_string());
@@ -136,6 +156,9 @@ impl NodeProvider {
         // without it, SvelteKit is a Node server and is not served statically.
         if Self::has_dependency(ctx, "@sveltejs/adapter-static") {
             return Some("build".to_string());
+        }
+        if Self::has_dependency(ctx, "vite") || Self::has_dependency(ctx, "astro") {
+            return Some("dist".to_string());
         }
         if Self::has_dependency(ctx, "@angular/core") {
             return Self::angular_output_dir(ctx);
@@ -666,6 +689,63 @@ mod tests {
         let ctx = AppContext::new(dir.path()).unwrap();
         let plan = NodeProvider.plan(&ctx).unwrap();
         assert_eq!(plan.start_command.as_deref(), Some("serve dist -l 3000"));
+    }
+
+    /// The start command planned for a package.json with these scripts and dependencies
+    fn planned_start(scripts: &str, dependencies: &str) -> Option<String> {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("package.json"),
+            format!(r#"{{"name":"w","scripts":{scripts},"dependencies":{dependencies}}}"#),
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("package-lock.json"), "{}").unwrap();
+        let ctx = AppContext::new(dir.path()).unwrap();
+        NodeProvider.plan(&ctx).unwrap().start_command
+    }
+
+    #[test]
+    fn server_rendered_vite_and_astro_apps_run_their_own_server() {
+        for (start, dep) in [
+            ("node .output/server/index.mjs", "vite"),
+            ("NODE_ENV=production node server.js", "vite"),
+            ("react-router-serve ./build/server/index.js", "vite"),
+            ("vite build && node server.js", "vite"),
+            ("node ./dist/server/entry.mjs", "astro"),
+        ] {
+            let planned = planned_start(
+                &format!(r#"{{"build":"build","start":"{start}"}}"#),
+                &format!(r#"{{"{dep}":"^7"}}"#),
+            );
+            assert_eq!(planned.as_deref(), Some("npm start"), "{start}");
+        }
+    }
+
+    #[test]
+    fn static_sites_with_a_dev_or_preview_start_script_stay_static() {
+        for (start, dep) in [
+            ("vite", "vite"),
+            ("vite preview", "vite"),
+            ("npm run dev", "vite"),
+            ("vite build && vite preview --port 3000", "vite"),
+            ("serve dist", "vite"),
+            ("astro dev", "astro"),
+        ] {
+            let planned = planned_start(
+                &format!(r#"{{"build":"build","start":"{start}"}}"#),
+                &format!(r#"{{"{dep}":"^7"}}"#),
+            );
+            assert_eq!(planned.as_deref(), Some("serve dist -l 3000"), "{start}");
+        }
+    }
+
+    #[test]
+    fn sveltekit_static_adapter_wins_over_its_vite_dependency() {
+        let planned = planned_start(
+            r#"{"build":"vite build"}"#,
+            r#"{"vite":"^7","@sveltejs/kit":"^2","@sveltejs/adapter-static":"^3"}"#,
+        );
+        assert_eq!(planned.as_deref(), Some("serve build -l 3000"));
     }
 
     #[test]

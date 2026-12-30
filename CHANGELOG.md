@@ -1,5 +1,11 @@
 # kiln
 
+## 0.2.2
+
+### Patch Changes
+
+- [#31](https://github.com/omnidotdev/kiln/pull/31) [`a4e7b6a`](https://github.com/omnidotdev/kiln/commit/a4e7b6ab19f57f6ece3524598b16d1a703de122d) Thanks [@coopbri](https://github.com/coopbri)! - JavaScript apps that patch their dependencies now build. Links to pages inside single-page apps now open directly instead of showing "not found".
+
 ## 0.2.1
 
 ### Patch Changes

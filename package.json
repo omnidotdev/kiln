@@ -1,6 +1,6 @@
 {
   "name": "@omnidotdev/kiln",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "private": true,
   "description": "Zero-config source-to-image container builder",
   "type": "module",

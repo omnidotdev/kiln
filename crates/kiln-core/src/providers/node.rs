@@ -166,6 +166,53 @@ impl NodeProvider {
         None
     }
 
+    /// Whether a static build is a single-page app: one `index.html` that routes in
+    /// the browser, so every path the server has no file for must answer with it.
+    /// Sites with a page per route (Astro, exports, prerendered Vite apps) are not
+    fn is_single_page_app(ctx: &AppContext) -> bool {
+        const PRERENDERS: [&str; 10] = [
+            "astro",
+            "next",
+            "@sveltejs/kit",
+            "vike",
+            "vite-plugin-ssr",
+            "vite-ssg",
+            "vite-react-ssg",
+            "@builder.io/qwik-city",
+            "@11ty/eleventy",
+            "@angular/ssr",
+        ];
+        if PRERENDERS.iter().any(|dep| Self::has_dependency(ctx, dep)) {
+            return false;
+        }
+        if Self::has_dependency(ctx, "react-scripts") || Self::has_dependency(ctx, "@angular/core") {
+            return true;
+        }
+        let html_pages = ctx
+            .list_files(".")
+            .iter()
+            .filter(|f| f.extension().is_some_and(|ext| ext == "html"))
+            .count();
+        Self::has_dependency(ctx, "vite") && ctx.has_file("index.html") && html_pages == 1
+    }
+
+    /// Folders of dependency patches the install step reads. An install whose
+    /// package.json names a patch fails when the patch file is not there yet
+    fn patch_dirs(ctx: &AppContext) -> Vec<CopyDirective> {
+        let pkg = ctx.read_file("package.json").unwrap_or_default();
+        ["patches", ".yarn/patches"]
+            .into_iter()
+            .filter(|dir| {
+                (pkg.contains(&format!("{dir}/")) || (*dir == "patches" && pkg.contains("patch-package")))
+                    && !ctx.list_files(dir).is_empty()
+            })
+            .map(|dir| CopyDirective {
+                src: dir.to_string(),
+                dest: dir.to_string(),
+            })
+            .collect()
+    }
+
     // node_modules from the deps stage, plus the built app (which includes any
     // generated output dir like Next's out/) from the build stage.
     fn runtime_copy_from(has_build: bool) -> Vec<CopyFrom> {
@@ -271,7 +318,8 @@ impl Provider for NodeProvider {
         let start_cmd = if let Some(override_cmd) = ctx.overrides.start_command.clone() {
             Some(override_cmd)
         } else if let Some(dir) = &static_dir {
-            Some(format!("serve {dir} -l 3000"))
+            let single = if Self::is_single_page_app(ctx) { "-s " } else { "" };
+            Some(format!("serve {single}{dir} -l 3000"))
         } else {
             Self::detect_start_command(ctx, &pm)?
         };
@@ -298,14 +346,16 @@ impl Provider for NodeProvider {
         // Copy package.json and the lockfile in one directive: the lockfile is a
         // glob (`*`) so a missing lockfile does not fail the COPY, while
         // package.json guarantees at least one source matches.
+        let mut deps_files = vec![CopyDirective {
+            src: format!("package.json {}", pm.lock_glob()),
+            dest: ".".to_string(),
+        }];
+        deps_files.extend(Self::patch_dirs(ctx));
         let deps_stage = Stage {
             name: "deps".to_string(),
             base_image: build_image.clone(),
             workdir: "/app".to_string(),
-            copy_files: vec![CopyDirective {
-                src: format!("package.json {}", pm.lock_glob()),
-                dest: ".".to_string(),
-            }],
+            copy_files: deps_files,
             copy_from: vec![],
             // Ensure node_modules exists even for a zero-dependency project (some
             // package managers create nothing), or the later
@@ -759,7 +809,7 @@ mod tests {
         std::fs::write(dir.path().join("package-lock.json"), "{}").unwrap();
         let ctx = AppContext::new(dir.path()).unwrap();
         let plan = NodeProvider.plan(&ctx).unwrap();
-        assert_eq!(plan.start_command.as_deref(), Some("serve build -l 3000"));
+        assert_eq!(plan.start_command.as_deref(), Some("serve -s build -l 3000"));
     }
 
     #[test]
@@ -793,7 +843,7 @@ mod tests {
         let ctx = AppContext::new(dir.path()).unwrap();
         let plan = NodeProvider.plan(&ctx).unwrap();
         // Angular 17+ writes the browser bundle under <outputPath>/browser
-        assert_eq!(plan.start_command.as_deref(), Some("serve dist/w/browser -l 3000"));
+        assert_eq!(plan.start_command.as_deref(), Some("serve -s dist/w/browser -l 3000"));
     }
 
     #[test]
@@ -812,7 +862,7 @@ mod tests {
         std::fs::write(dir.path().join("package-lock.json"), "{}").unwrap();
         let ctx = AppContext::new(dir.path()).unwrap();
         let plan = NodeProvider.plan(&ctx).unwrap();
-        assert_eq!(plan.start_command.as_deref(), Some("serve dist/w -l 3000"));
+        assert_eq!(plan.start_command.as_deref(), Some("serve -s dist/w -l 3000"));
     }
 
     #[test]
@@ -966,5 +1016,70 @@ mod tests {
         // start is `node ...`, not `<pm> ...`, so the runtime needs no pm setup.
         let runtime = plan.stages.iter().find(|s| s.name == "runtime").unwrap();
         assert!(runtime.commands.is_empty());
+    }
+
+    fn plan_for(files: &[(&str, &str)]) -> BuildPlan {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, content) in files {
+            let path = dir.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        }
+        NodeProvider.plan(&AppContext::new(dir.path()).unwrap()).unwrap()
+    }
+
+    fn deps_sources(plan: &BuildPlan) -> Vec<String> {
+        let deps = plan.stages.iter().find(|s| s.name == "deps").unwrap();
+        deps.copy_files.iter().map(|c| c.src.clone()).collect()
+    }
+
+    #[test]
+    fn dependency_patches_are_copied_before_install() {
+        let bun = r#"{"name":"t","patchedDependencies":{"a@1.0.0":"patches/a@1.0.0.patch"}}"#;
+        let plan = plan_for(&[("package.json", bun), ("bun.lock", ""), ("patches/a@1.0.0.patch", "x")]);
+        assert_eq!(deps_sources(&plan), ["package.json bun.lock*", "patches"]);
+
+        let postinstall = r#"{"name":"t","scripts":{"postinstall":"patch-package"}}"#;
+        let plan = plan_for(&[("package.json", postinstall), ("patches/a+1.0.0.patch", "x")]);
+        assert_eq!(deps_sources(&plan), ["package.json package-lock.json*", "patches"]);
+
+        let yarn = r#"{"name":"t","resolutions":{"a":"patch:a@npm%3A1.0.0#~/.yarn/patches/a.patch"}}"#;
+        let plan = plan_for(&[
+            ("package.json", yarn),
+            ("yarn.lock", ""),
+            (".yarn/patches/a.patch", "x"),
+        ]);
+        assert_eq!(deps_sources(&plan), ["package.json yarn.lock*", ".yarn/patches"]);
+    }
+
+    #[test]
+    fn an_unused_or_missing_patches_folder_is_not_copied() {
+        let plan = plan_for(&[("package.json", r#"{"name":"t"}"#), ("patches/notes.txt", "x")]);
+        assert_eq!(deps_sources(&plan).len(), 1);
+        let plan = plan_for(&[(
+            "package.json",
+            r#"{"name":"t","scripts":{"postinstall":"patch-package"}}"#,
+        )]);
+        assert_eq!(deps_sources(&plan).len(), 1);
+    }
+
+    #[test]
+    fn single_page_apps_answer_every_path_with_the_index() {
+        let vite = r#"{"scripts":{"build":"vite build"},"devDependencies":{"vite":"5"}}"#;
+        let start = |files: &[(&str, &str)]| plan_for(files).start_command.unwrap();
+        assert_eq!(
+            start(&[("package.json", vite), ("index.html", "")]),
+            "serve -s dist -l 3000"
+        );
+        // A second page means the paths are real files
+        assert_eq!(
+            start(&[("package.json", vite), ("index.html", ""), ("about.html", "")]),
+            "serve dist -l 3000"
+        );
+        let prerendered = r#"{"scripts":{"build":"vite-ssg build"},"devDependencies":{"vite":"5","vite-ssg":"1"}}"#;
+        assert_eq!(
+            start(&[("package.json", prerendered), ("index.html", "")]),
+            "serve dist -l 3000"
+        );
     }
 }
